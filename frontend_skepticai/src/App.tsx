@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useMemo } from 'react';
+import React, { useState, useEffect, useMemo, useRef } from 'react';
 import { 
   ChatConversation, 
   ChatMessage, 
@@ -61,6 +61,8 @@ export default function App() {
   const [isLoading, setIsLoading] = useState(false);
   const [currentAnalysisStep, setCurrentAnalysisStep] = useState<number>(0);
   const [activeAnalysisMessageId, setActiveAnalysisMessageId] = useState<string | null>(null);
+  const activeChatIdRef = useRef<string | null>(activeChatId);
+  activeChatIdRef.current = activeChatId;
 
   // Layout & Responsive States
   const [isSidebarCollapsed, setIsSidebarCollapsed] = useState(false);
@@ -132,38 +134,64 @@ export default function App() {
     storageService.saveUserProfile(userProfile);
   }, [userProfile]);
 
-  // Validate stored JWT on app start and load the user profile
+  // Merge backend session summaries without wiping already-loaded or in-flight messages
+  const mergeBackendSessions = (sessions: Array<{ id: string; title: string; createdAt: string; updatedAt: string; modelId: string }>) => {
+    setConversations(prev => {
+      const prevById = new Map<string, ChatConversation>(prev.map(c => [c.id, c]));
+      const backendIds = new Set(sessions.map(s => s.id));
+
+      const merged = sessions.map(s => {
+        const existing = prevById.get(s.id);
+        return {
+          id: s.id,
+          title: s.title,
+          createdAt: s.createdAt,
+          updatedAt: s.updatedAt,
+          modelId: (AVAILABLE_MODELS.some(m => m.id === s.modelId) ? s.modelId : DEFAULT_MODEL_ID) as ModelId,
+          // Keep already-loaded messages in memory instead of wiping them to []
+          messages: existing ? existing.messages : [],
+        };
+      });
+
+      // Keep any in-flight/newly created local chats not yet in this snapshot
+      const localOnly = prev.filter(
+        c => !backendIds.has(c.id) && (c.id === activeChatIdRef.current || c.id.startsWith('chat-'))
+      );
+      return [...localOnly, ...merged];
+    });
+  };
+
+  // Validate stored JWT on app start and load the user profile (with cleanup to avoid StrictMode double-clobber)
   useEffect(() => {
+    let cancelled = false;
     const token = getAuthToken();
     if (!token) {
       setUserProfile({ ...storageService.getUserProfile(), isLoggedIn: false });
       return;
     }
 
-getMe()
+    getMe()
       .then(async (user) => {
+        if (cancelled) return;
         if (user) {
           setUserProfile({ ...user, isLoggedIn: true });
-          // Load chat sessions from database
           const sessions = await fetchChatSessions();
-          setConversations(sessions.map(s => ({
-            id: s.id,
-            title: s.title,
-            createdAt: s.createdAt,
-            updatedAt: s.updatedAt,
-            modelId: s.modelId as ModelId,
-            messages: []
-          })));
+          if (cancelled) return;
+          mergeBackendSessions(sessions);
         } else {
-          // Invalid token – clear session
           logout();
           setUserProfile({ ...storageService.getUserProfile(), isLoggedIn: false });
         }
       })
       .catch(() => {
+        if (cancelled) return;
         logout();
         setUserProfile({ ...storageService.getUserProfile(), isLoggedIn: false });
       });
+
+    return () => {
+      cancelled = true;
+    };
   }, []);
 
   // Handle Model Selection
@@ -184,35 +212,41 @@ getMe()
   // Select Existing Chat
   const handleSelectChat = async (id: string) => {
     setActiveChatId(id);
+    activeChatIdRef.current = id;
     const chat = conversations.find(c => c.id === id);
     if (chat) {
       const validModel = AVAILABLE_MODELS.some(m => m.id === chat.modelId)
         ? chat.modelId
         : DEFAULT_MODEL_ID;
       setSelectedModelId(validModel);
-      // Load messages from API
+
+      // Immediately show existing in-memory analysis if already loaded
+      if (chat.messages.length > 0) {
+        const existingAi = [...chat.messages].reverse().find(m => m.role === 'assistant' && m.analysis);
+        setActiveAnalysisMessageId(existingAi ? existingAi.id : null);
+      }
+
+      // Skip API fetch for unsaved local temp chats
+      if (id.startsWith('chat-')) return;
+
+      // Load messages from API, guarding against stale responses if user switched chats
       try {
         const messages = await fetchChatMessages(id);
-        // Update the chat with loaded messages
-        setConversations(prev => prev.map(c => 
-          c.id === id ? { ...c, messages } : c
+        setConversations(prev => prev.map(c =>
+          c.id === id ? { ...c, messages: messages.length > 0 ? messages : c.messages } : c
         ));
-        // Pick latest assistant message
+        if (activeChatIdRef.current !== id) return;
         const latestAi = [...messages].reverse().find(m => m.role === 'assistant' && m.analysis);
         if (latestAi) {
           setActiveAnalysisMessageId(latestAi.id);
-        } else {
+        } else if (messages.length > 0) {
           setActiveAnalysisMessageId(null);
         }
       } catch (err) {
         console.error('Failed to load messages:', err);
-        // Fallback to local messages
+        if (activeChatIdRef.current !== id) return;
         const latestAi = [...chat.messages].reverse().find(m => m.role === 'assistant' && m.analysis);
-        if (latestAi) {
-          setActiveAnalysisMessageId(latestAi.id);
-        } else {
-          setActiveAnalysisMessageId(null);
-        }
+        setActiveAnalysisMessageId(latestAi ? latestAi.id : null);
       }
     }
   };
@@ -552,7 +586,15 @@ getMe()
       <AuthModal
         isOpen={isAuthModalOpen}
         onClose={() => setIsAuthModalOpen(false)}
-        onLogin={(profile) => setUserProfile(profile)}
+        onLogin={async (profile) => {
+          setUserProfile(profile);
+          try {
+            const sessions = await fetchChatSessions();
+            mergeBackendSessions(sessions);
+          } catch {
+            // ignore if mock login without backend token
+          }
+        }}
         initialMode={authModalMode}
       />
 
