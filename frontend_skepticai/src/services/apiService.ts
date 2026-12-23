@@ -178,22 +178,39 @@ export async function sendChatMessage(
   modelId: ModelId,
   attachments: AttachedFile[] = [],
   history: ChatMessage[] = [],
-  onStepProgress?: (step: number) => void
-): Promise<{ answer: string; analysis: AnalysisReportData }> {
+  onStepProgress?: (step: number) => void,
+  chatSessionId?: string | null
+): Promise<{ answer: string; analysis: AnalysisReportData; chatSessionId?: string }> {
   const startTime = Date.now();
 
   if (onStepProgress) onStepProgress(0);
+  // Advance pipeline progress indicator smoothly while backend runs
+  let stepIdx = 0;
+  const stepTimer = onStepProgress
+    ? window.setInterval(() => {
+        stepIdx = Math.min(stepIdx + 1, 4);
+        onStepProgress(stepIdx);
+      }, 1200)
+    : null;
 
-  const response = await fetch(`${getApiBaseUrl()}/api/chat`, {
-    method: 'POST',
-    headers: getAuthHeaders(),
-    body: JSON.stringify({
-      prompt,
-      model: modelId,
-      attachments: attachments.map(a => ({ name: a.name, type: a.type, size: a.size })),
-      history: history.slice(-6).map(m => ({ role: m.role, content: m.content }))
-    })
-  });
+  let response: Response;
+  try {
+    response = await fetch(`${getApiBaseUrl()}/api/chat`, {
+      method: 'POST',
+      headers: getAuthHeaders(),
+      body: JSON.stringify({
+        prompt,
+        model: modelId,
+        attachments: attachments.map(a => ({ name: a.name, type: a.type, size: a.size })),
+        history: history.slice(-6).map(m => ({ role: m.role, content: m.content })),
+        chatSessionId: chatSessionId || undefined,
+      })
+    });
+  } finally {
+    if (stepTimer !== null) window.clearInterval(stepTimer);
+  }
+
+  if (onStepProgress) onStepProgress(4);
 
   if (!response.ok) {
     if (response.status === 401) {
@@ -231,7 +248,8 @@ export async function sendChatMessage(
 
   return {
     answer: payload.answer,
-    analysis
+    analysis,
+    chatSessionId: payload.chatSessionId,
   };
 }
 
@@ -246,15 +264,11 @@ export interface ChatSessionSummary {
 
 export interface MessageDetail {
   id: string;
-  role: string;
+  role: 'user' | 'assistant';
   content: string;
   timestamp: string;
-  modelId: string | null;
-  analysis: {
-    confidence: number;
-    status: string;
-    summary: string | null;
-  } | null;
+  modelId?: ModelId;
+  analysis?: AnalysisReportData;
 }
 
 export async function fetchChatSessions(): Promise<ChatSessionSummary[]> {

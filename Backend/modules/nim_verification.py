@@ -1,60 +1,88 @@
-"""Verification of claims using NVIDIA NIM models (replaces OpenRouter).
+"""Parallel multi-model verification of claims (NVIDIA NIM + Google Gemini).
 
-This module runs three free, lightweight NVIDIA NIM-hosted models against a
-list of claims and aggregates their verdicts via majority voting, mirroring
-the interface of openrouter_verification.verify_claims exactly so it can be
-swapped in without touching main.py or any other caller.
+Runs a fast, active, cross-lab 3-model ensemble concurrently and aggregates
+per-claim verdicts via majority voting:
+    - nvidia/nemotron-3.5-lightning-30b-a3b  (NVIDIA NIM, ~1.6s, thinking disabled)
+    - nvidia/nemotron-3.5-super-vl-120b-a12b (NVIDIA NIM, ~2.9s, thinking disabled)
+    - gemini:gemini-3.1-flash-lite           (Google Gemini, ~2.1s, distinct lab)
 
-Models chosen (all free-tier NIM endpoints, small *active* param counts
-despite large total MoE sizes, from three different labs for voting
-diversity):
-    - nvidia/nemotron-3.5-lightning-30b-a3b   (30B MoE, 3B active)
-    - google/gemma-4-31b-it                   (31B MoE, 31B active)
-    - nvidia/nemotron-3-super-120b-a12b       (120B MoE, 12B active)
-
-Uses a dedicated API key (NVIDIA_NIM_API_2) so verification traffic is
-tracked/billed separately from answer-generation NIM traffic
-(NVIDIA_NIM_API), per the user's request.
+Key improvements:
+1. Replaced discontinued 410-Gone models (`google/gemma-4-31b-it` and
+   `nvidia/nemotron-3-super-120b-a12b`) with live, verified endpoints.
+2. Disabled internal thinking tokens (`enable_thinking=False`) on NIM reasoning
+   models so they never return empty content or waste 10-15s reasoning.
+3. Executes all verifier models concurrently via ThreadPoolExecutor (~3x faster).
+4. Respects Call 1's retrieval triage: high-confidence claims marked
+   `needs_retrieval=False` with no retrieved evidence bypass Call 2 rather than
+   being sent with `Evidence: (none)` and forced to `insufficient_evidence`.
+5. Captures concise per-claim `reason` strings from verifiers for the UI.
 """
 
 from __future__ import annotations
 
+from collections import Counter, defaultdict
+from concurrent.futures import ThreadPoolExecutor
 import json
 import os
 import re
-from collections import Counter, defaultdict
-from typing import List, Dict, Optional
+import time
+from typing import Dict, List, Optional, Tuple
 
 from Backend.modules import metrics
 from Backend.modules.call2_verification import _SYSTEM_PROMPT, _format_claim_batch
+from Backend.modules.genai_client import generate as genai_generate
 
 NVIDIA_NIM_BASE_URL = "https://integrate.api.nvidia.com/v1"
 
-# Model identifiers to use for verification. If NVIDIA changes/retires a free
-# endpoint, update the id here (get the exact "API Reference" model id from
-# the model's page on build.nvidia.com) — one bad id will only disable that
-# one model's vote, not the whole pipeline, since call_nim_model fails soft
-# per-model with visible logging.
+# Live, verified, low-latency cross-lab ensemble (2 NVIDIA NIM + 1 Google Gemini)
 VERIFICATION_MODEL_IDS = [
     "nvidia/nemotron-3.5-lightning-30b-a3b",
-    "google/gemma-4-31b-it",
-    "nvidia/nemotron-3-super-120b-a12b",
+    "nvidia/nemotron-3.5-super-vl-120b-a12b",
+    "gemini:gemini-3.1-flash-lite",
 ]
+
+_VALID_VERDICTS = {"supported", "refuted", "insufficient_evidence"}
 
 
 def _get_nim_api_key() -> Optional[str]:
-    """Read the dedicated NVIDIA NIM verification key from the environment."""
-    return os.getenv("NVIDIA_NIM_API_2")
+    """Read the dedicated NVIDIA NIM verification key (falling back to primary key)."""
+    return os.getenv("NVIDIA_NIM_API_2") or os.getenv("NVIDIA_NIM_API")
 
 
-def call_nim_model(model_id: str, system_prompt: str, user_prompt: str) -> Optional[str]:
-    """Invoke an NVIDIA NIM model with a system and user prompt.
+def call_nim_model(
+    model_id: str, system_prompt: str, user_prompt: str
+) -> Optional[str]:
+    """Invoke a configured verification model (NVIDIA NIM or ``gemini:<model>``).
 
-    Returns the response text, or None on failure. Failures are printed
-    (status code + response body / exception) rather than swallowed, so a
-    bad model id or auth problem is visible in logs instead of silently
-    producing an empty vote for every claim.
+    Returns the raw response text, or None on failure.
     """
+    start = time.perf_counter()
+
+    # Cross-lab Google Gemini verifier path
+    if model_id.startswith("gemini:"):
+        gemini_model = model_id.split(":", 1)[1]
+        try:
+            resp = genai_generate(
+                model=gemini_model,
+                prompt=system_prompt + "\n\n" + user_prompt,
+                temperature=0.0,
+                max_output_tokens=2048,
+                thinking_budget=0,
+            )
+            metrics.add_latency(time.perf_counter() - start)
+            if resp is None:
+                return None
+            content = (resp.text or "").strip()
+            if not content:
+                print(f"[VERIFY FAILED] model={model_id!r} returned empty content")
+                return None
+            return content
+        except Exception as e:
+            metrics.add_latency(time.perf_counter() - start)
+            print(f"[VERIFY FAILED] model={model_id!r} exception={e!r}")
+            return None
+
+    # NVIDIA NIM OpenAI-compatible verifier path
     api_key = _get_nim_api_key()
     if not api_key:
         print("[NIM VERIFY SKIPPED] NVIDIA_NIM_API_2 not configured")
@@ -67,10 +95,12 @@ def call_nim_model(model_id: str, system_prompt: str, user_prompt: str) -> Optio
         return None
 
     try:
-        # timeout=45: without an explicit timeout, a slow or stalled model
-        # can hang the OpenAI client indefinitely, which hangs the whole
-        # /api/chat request with no visible error. Fail fast instead.
-        client = OpenAI(api_key=api_key, base_url=NVIDIA_NIM_BASE_URL, timeout=45.0)
+        client = OpenAI(
+            api_key=api_key,
+            base_url=NVIDIA_NIM_BASE_URL,
+            timeout=20.0,
+            max_retries=0,
+        )
         response = client.chat.completions.create(
             model=model_id,
             messages=[
@@ -78,24 +108,23 @@ def call_nim_model(model_id: str, system_prompt: str, user_prompt: str) -> Optio
                 {"role": "user", "content": user_prompt},
             ],
             temperature=0.0,
-            max_tokens=2000,
+            max_tokens=1500,
+            extra_body={"chat_template_kwargs": {"enable_thinking": False}},
         )
+        metrics.add_latency(time.perf_counter() - start)
         content = response.choices[0].message.content
-        if not content:
+        if not content or not content.strip():
             print(f"[NIM VERIFY FAILED] model={model_id!r} returned empty content")
             return None
         return content
     except Exception as e:
+        metrics.add_latency(time.perf_counter() - start)
         print(f"[NIM VERIFY FAILED] model={model_id!r} exception={e!r}")
         return None
 
 
 def _parse_verdicts(response_text: str, model_id: str = "") -> List[Dict]:
-    """Extract the ``verdicts`` list from the model's raw response.
-
-    Handles markdown code fences (```json ... ```) the same way Call 1 and
-    Call 2 do, since NIM models sometimes wrap JSON output in them.
-    """
+    """Extract the ``verdicts`` list from the model's raw response."""
     if not response_text:
         return []
     cleaned = response_text.strip()
@@ -107,82 +136,141 @@ def _parse_verdicts(response_text: str, model_id: str = "") -> List[Dict]:
     json_str = json_match.group(0) if json_match else cleaned
     try:
         data = json.loads(json_str)
-        if isinstance(data, dict) and "verdicts" in data:
+        if isinstance(data, dict) and isinstance(data.get("verdicts"), list):
             return data["verdicts"]
-        print(f"[NIM VERIFY] model={model_id!r} unexpected JSON shape (no 'verdicts' key): {json_str[:300]!r}")
+        print(
+            f"[NIM VERIFY] model={model_id!r} unexpected JSON shape (no 'verdicts' key): {json_str[:250]!r}"
+        )
     except Exception as e:
-        print(f"[NIM VERIFY] model={model_id!r} JSON parse failed: {e!r} | raw: {json_str[:300]!r}")
+        print(
+            f"[NIM VERIFY] model={model_id!r} JSON parse failed: {e!r} | raw: {json_str[:250]!r}"
+        )
     return []
 
 
-def verify_claims(claims: List[Dict], model_ids: List[str] = None) -> List[Dict]:
-    """Verify each claim with the configured NVIDIA NIM verification models.
+def verify_claims(
+    claims: List[Dict], model_ids: Optional[List[str]] = None
+) -> List[Dict]:
+    """Verify claims concurrently across the configured multi-model ensemble.
 
-    Same interface and majority-vote aggregation logic as
-    openrouter_verification.verify_claims, so this is a drop-in replacement.
-
-    Parameters
-    ----------
-    claims: List[Dict]
-        The claim dictionaries produced by the decomposition step.
-    model_ids: List[str] | None
-        Model identifiers to use. If ``None``, VERIFICATION_MODEL_IDS is used.
-
-    Returns
-    -------
-    List[Dict]
-        The same claim objects enriched with a ``verdict`` field (aggregated)
-        and a private ``_verifier_results`` list containing the raw verdicts
-        from each model for debugging/analysis.
+    Claims explicitly triaged by Call 1 as high-confidence / not needing
+    retrieval (`needs_retrieval is False`, `self_confidence >= 0.7`, and no
+    evidence attached) bypass Call 2 per the bounded-cost architecture so they
+    are not falsely penalized for having empty evidence. All other claims are
+    verified in parallel batches and combined via majority voting.
     """
+    if not claims:
+        return []
+
     if model_ids is None:
         model_ids = VERIFICATION_MODEL_IDS
 
+    claims_to_verify: List[Dict] = []
+    skipped_ids = set()
+
+    for claim in claims:
+        has_evidence = bool(claim.get("evidence"))
+        needs_ret = claim.get("needs_retrieval", True)
+        self_conf = claim.get("self_confidence")
+        high_conf = isinstance(self_conf, (int, float)) and float(self_conf) >= 0.7
+
+        if not needs_ret and not has_evidence and high_conf:
+            skipped_ids.add(claim.get("id"))
+            claim["verdict"] = "supported"
+            claim["verification_path"] = "high_confidence_skip"
+            claim["_verifier_results"] = ["supported"]
+            claim["reason"] = (
+                "High-confidence contextual/general claim; external retrieval was not required."
+            )
+        else:
+            claims_to_verify.append(claim)
+
     batch_size = 20
-    verdicts_by_claim: Dict[str, List[str]] = defaultdict(list)
+    tasks: List[Tuple[str, List[Dict]]] = []
     for model_id in model_ids:
-        for i in range(0, len(claims), batch_size):
-            batch = claims[i : i + batch_size]
-            user_prompt = _format_claim_batch(batch)
-            metrics.increment_llm_calls()
-            resp_text = call_nim_model(model_id, _SYSTEM_PROMPT, user_prompt)
-            if resp_text is None:
-                # Model call failed; skip this batch for this model (the
-                # other models' votes still count for these claims).
+        for i in range(0, len(claims_to_verify), batch_size):
+            tasks.append((model_id, claims_to_verify[i : i + batch_size]))
+
+    def _run_task(task: Tuple[str, List[Dict]]) -> List[Dict]:
+        m_id, batch = task
+        user_prompt = _format_claim_batch(batch)
+        metrics.increment_llm_calls()
+        resp_text = call_nim_model(m_id, _SYSTEM_PROMPT, user_prompt)
+        if resp_text is None:
+            return []
+        return _parse_verdicts(resp_text, m_id)
+
+    verdicts_by_claim: Dict[str, List[str]] = defaultdict(list)
+    reasons_by_claim_verdict: Dict[Tuple[str, str], List[str]] = defaultdict(list)
+
+    if len(tasks) == 1:
+        task_outputs = [_run_task(tasks[0])]
+    elif len(tasks) > 1:
+        max_workers = min(len(tasks), 6)
+        with ThreadPoolExecutor(max_workers=max_workers) as pool:
+            task_outputs = list(pool.map(_run_task, tasks))
+    else:
+        task_outputs = []
+
+    for batch_verdicts in task_outputs:
+        for v in batch_verdicts:
+            if not isinstance(v, dict):
                 continue
-            batch_verdicts = _parse_verdicts(resp_text, model_id)
-            for v in batch_verdicts:
-                claim_id = v.get("id")
-                verdict = v.get("verdict")
-                if claim_id and verdict:
-                    verdicts_by_claim[claim_id].append(verdict)
+            claim_id = v.get("id")
+            verdict = str(v.get("verdict", "")).strip().lower()
+            reason = str(v.get("reason") or v.get("explanation") or "").strip()
+            if claim_id and verdict in _VALID_VERDICTS:
+                verdicts_by_claim[claim_id].append(verdict)
+                if reason:
+                    reasons_by_claim_verdict[(claim_id, verdict)].append(reason)
 
     for claim in claims:
         cid = claim.get("id")
+        if cid in skipped_ids:
+            continue
         vlist = verdicts_by_claim.get(cid, [])
         claim["_verifier_results"] = vlist
+        claim["verification_path"] = "multi_model_ensemble"
         if not vlist:
             claim["verdict"] = "insufficient_evidence"
+            claim["reason"] = (
+                "No verification models returned a verdict for this claim."
+                if claim.get("evidence")
+                else "No external evidence was retrieved to verify this claim."
+            )
             continue
+
         counts = Counter(vlist)
         most_common = counts.most_common()
         top_count = most_common[0][1]
         top_verdicts = [v for v, c in most_common if c == top_count]
         if len(top_verdicts) == 1:
-            claim["verdict"] = top_verdicts[0]
+            winning_verdict = top_verdicts[0]
+            claim["verdict"] = winning_verdict
+            reasons = reasons_by_claim_verdict.get((cid, winning_verdict), [])
+            if reasons:
+                claim["reason"] = reasons[0]
+            elif winning_verdict == "insufficient_evidence":
+                claim["reason"] = (
+                    "Retrieved evidence did not conclusively confirm or refute this claim."
+                )
+            elif winning_verdict == "refuted":
+                claim["reason"] = "Retrieved evidence directly contradicts this claim."
+            else:
+                claim["reason"] = "Supported by retrieved evidence."
         else:
             claim["verdict"] = "insufficient_evidence"
+            claim["reason"] = (
+                f"Verification models disagreed ({', '.join(vlist)}); marked unverified."
+            )
     return claims
 
 
-# ---------------------------------------------------------------------------
-# Simple CLI for manual testing
-# ---------------------------------------------------------------------------
 if __name__ == "__main__":
     import sys
 
     if len(sys.argv) < 2:
-        print("Usage: python -m modules.nim_verification <claims_json_file>")
+        print("Usage: python -m Backend.modules.nim_verification <claims_json_file>")
         sys.exit(1)
     path = sys.argv[1]
     with open(path, "r", encoding="utf-8") as f:

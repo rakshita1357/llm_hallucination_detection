@@ -206,16 +206,8 @@ Decompose this answer into atomic claims following the format above.
             return None
 
         content = response.text or ""
-        try:
-            print(f"[CALL1 DEBUG] finish_reason: {response.candidates[0].finish_reason}")
-            print(f"[CALL1 DEBUG] usage_metadata: {response.usage_metadata}")
-        except Exception as _dbg_e:
-            print(f"[CALL1 DEBUG] could not read finish_reason/usage: {_dbg_e!r}")
-        print(f"[CALL1 DEBUG] raw response.text repr: {content!r}")
 
-        # Strip markdown code fences (```json ... ``` or ``` ... ```) if present,
-        # since Gemini sometimes wraps JSON output in them regardless of the
-        # "no text outside JSON" instruction in the prompt.
+        # Strip markdown code fences (```json ... ``` or ``` ... ```) if present
         cleaned = content.strip()
         if cleaned.startswith("```"):
             cleaned = re.sub(r"^```[a-zA-Z]*\n?", "", cleaned)
@@ -255,10 +247,9 @@ def _fallback_rule_based(question: str, answer_text: str, token_logprobs: Option
     claims: List = []
     for i, claim_text in enumerate(raw_claims, start=1):
         confidence = _compute_self_confidence(claim_text)
-        # Always retrieve evidence for factual claims; self_confidence influences
-        # verification weighting, not retrieval gating.
-        needs_retrieval = True
-        search_query = _generate_search_query(claim_text)
+        # Retrieve evidence unless heuristic confidence is clearly high (>= 0.65)
+        needs_retrieval = confidence < 0.65
+        search_query = _generate_search_query(claim_text) if needs_retrieval else None
 
         claim = Claim(
             id=f"c{i}",

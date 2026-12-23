@@ -1,9 +1,8 @@
 nltk
-google-generativeai
+google-genai
 python-dotenv
 sentence-transformers
 requests
-dotenv
 spacy
 uvicorn
 fastapi
@@ -13,5 +12,10 @@ openai
 sqlalchemy[asyncio]
 asyncpg
 alembic
-# Password hashing
+# Auth & validation
 passlib[bcrypt]
+python-jose[cryptography]
+pydantic[email]
+# Testing
+pytest
+httpx

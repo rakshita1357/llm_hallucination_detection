@@ -44,7 +44,10 @@ export default function App() {
     }
     return storageService.getUserProfile();
   });
-  const [selectedModelId, setSelectedModelId] = useState<ModelId>(settings.defaultModel || DEFAULT_MODEL_ID);
+  const [selectedModelId, setSelectedModelId] = useState<ModelId>(() => {
+    const candidate = settings.defaultModel || DEFAULT_MODEL_ID;
+    return AVAILABLE_MODELS.some(m => m.id === candidate) ? candidate : DEFAULT_MODEL_ID;
+  });
 
   // Handle Sign Out
   const handleSignOut = async () => {
@@ -183,7 +186,10 @@ getMe()
     setActiveChatId(id);
     const chat = conversations.find(c => c.id === id);
     if (chat) {
-      setSelectedModelId(chat.modelId);
+      const validModel = AVAILABLE_MODELS.some(m => m.id === chat.modelId)
+        ? chat.modelId
+        : DEFAULT_MODEL_ID;
+      setSelectedModelId(validModel);
       // Load messages from API
       try {
         const messages = await fetchChatMessages(id);
@@ -294,6 +300,9 @@ getMe()
     setCurrentAnalysisStep(0);
 
     try {
+      const persistedSessionId =
+        targetChatId && !targetChatId.startsWith('chat-') ? targetChatId : null;
+
       const result = await sendChatMessage(
         prompt,
         modelId,
@@ -301,16 +310,16 @@ getMe()
         currentMessages,
         (step) => {
           setCurrentAnalysisStep(step);
-        }
+        },
+        persistedSessionId
       );
 
-      // Handle new chat session ID from backend
-      if (result.chatSessionId && (!targetChatId || !conversations.some(c => c.id === targetChatId))) {
-        // This was a new chat - update the local chat ID
+      // Replace temporary local chat ID with the persisted UUID from backend
+      if (result.chatSessionId && targetChatId && targetChatId !== result.chatSessionId) {
+        const previousChatId = targetChatId;
         targetChatId = result.chatSessionId;
-        // Update the conversation list with the correct ID
-        setConversations(prev => prev.map(c => 
-          c.id === targetChatId ? { ...c, id: result.chatSessionId! } : c
+        setConversations(prev => prev.map(c =>
+          c.id === previousChatId ? { ...c, id: result.chatSessionId! } : c
         ));
         setActiveChatId(result.chatSessionId);
       }

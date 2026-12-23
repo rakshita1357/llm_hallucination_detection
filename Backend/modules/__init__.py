@@ -10,15 +10,20 @@ from Backend.modules.answer_generator import generate_answer
 from Backend.modules.atomic_claim_extractor import extract_atomic_claims
 
 # Call 1 - Claim decomposition
-from Backend.modules.call1_decomposition import call1_run
+from Backend.modules.call1_decomposition import (
+    Claim,
+    _compute_self_confidence,
+    call1_run,
+)
 
 # Retrieval
 from Backend.modules.retrieval import retrieve_for_claims
 
-# Verification (NVIDIA NIM — replaces OpenRouter; same interface)
+# Verification (Parallel NVIDIA NIM + Google Gemini ensemble)
 from Backend.modules.nim_verification import (
-    verify_claims,
     VERIFICATION_MODEL_IDS,
+    call_nim_model,
+    verify_claims,
 )
 
 # Aggregation
@@ -40,40 +45,30 @@ from Backend.modules.escalation import escalate_residual_claims
 # Metrics (module)
 from Backend.modules import metrics
 
-# OpenRouter client
+# OpenRouter client (legacy)
 from Backend.modules.openrouter_client import call_model
 
 # Call 2 verification internals
 from Backend.modules.call2_verification import _SYSTEM_PROMPT, _format_claim_batch
 
 __all__ = [
-    # Answer generation
     "generate_answer",
-    # Atomic claim extraction
     "extract_atomic_claims",
-    # Call 1
+    "Claim",
+    "_compute_self_confidence",
     "call1_run",
-    # Retrieval
     "retrieve_for_claims",
-    # Verification
     "verify_claims",
+    "call_nim_model",
     "VERIFICATION_MODEL_IDS",
-    # Aggregation
     "aggregate_claims",
-    # Phase 2 - Claim pair similarity
     "compute_claim_pair_similarities",
-    # Phase 2 - Graph propagation
     "propagate_claims",
-    # NLI
     "run_nli_on_claim_pairs",
-    # Residual/Escalation
     "identify_residual_claims",
     "escalate_residual_claims",
-    # Metrics
     "metrics",
-    # OpenRouter
     "call_model",
-    # Call 2 internals
     "_SYSTEM_PROMPT",
     "_format_claim_batch",
 ]

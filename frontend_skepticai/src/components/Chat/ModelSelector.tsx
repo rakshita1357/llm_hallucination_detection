@@ -33,13 +33,12 @@ export const ModelSelector: React.FC<ModelSelectorProps> = ({
 
   const getModelIcon = (id: ModelId) => {
     switch (id) {
-      case 'nvidia/nemotron-3-super-120b-a12b':
+      case 'nvidia/nemotron-3.5-super-vl-120b-a12b':
+      case 'nvidia/nemotron-3.5-lightning-30b-a3b':
         return <Cpu className="w-4 h-4 text-emerald-400" />;
-      case 'google/gemma-4-31b-it':
-        return <Sparkles className="w-4 h-4 text-blue-400" />;
-      case 'gemini-2-5-pro':
-      case 'gemini-2-5-flash':
-        return <Sparkles className="w-4 h-4 text-blue-400" />;
+      case 'gemini-3.1-flash-lite':
+        return <Zap className="w-4 h-4 text-sky-400" />;
+      case 'gemini-2.5-flash':
       default:
         return <Sparkles className="w-4 h-4 text-blue-400" />;
     }

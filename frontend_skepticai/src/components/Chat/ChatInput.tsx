@@ -45,7 +45,7 @@ export const ChatInput: React.FC<ChatInputProps> = ({
     if (!files || files.length === 0) return;
 
     const newAttachments: AttachedFile[] = [];
-    Array.from(files).forEach((file) => {
+    Array.from(files).forEach((file: File) => {
       // Basic size limit check: 15MB
       if (file.size > 15 * 1024 * 1024) {
         alert(`File "${file.name}" exceeds the 15MB size limit.`);
