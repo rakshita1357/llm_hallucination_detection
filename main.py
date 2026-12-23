@@ -778,7 +778,7 @@ async def get_chats(
     """Get all chat sessions for the current user."""
     async with get_session() as session:
         chat_repo = ChatSessionRepository(session)
-        sessions = await chat_repo.get_by_user(current_user.id)
+        sessions_with_counts = await chat_repo.get_by_user_with_counts(current_user.id)
         return [
             ChatSessionResponse(
                 id=str(s.id),
@@ -786,9 +786,9 @@ async def get_chats(
                 createdAt=s.created_at.isoformat(),
                 updatedAt=s.updated_at.isoformat(),
                 modelId=s.selected_model,
-                messageCount=len(s.messages),
+                messageCount=msg_count,
             )
-            for s in sessions
+            for s, msg_count in sessions_with_counts
         ]
 
 

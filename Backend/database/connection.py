@@ -88,6 +88,7 @@ def init_db() -> None:
         max_overflow=10,
         pool_timeout=30,
         pool_recycle=1800,  # Recycle connections every 30 minutes
+        connect_args={"statement_cache_size": 0},
     )
 
     _session_factory = async_sessionmaker(
