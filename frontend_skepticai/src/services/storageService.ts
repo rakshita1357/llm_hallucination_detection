@@ -9,7 +9,7 @@ const STORAGE_KEYS = {
 
 export const DEFAULT_SETTINGS: UserSettings = {
   theme: 'dark',
-  defaultModel: 'gemini-2-5-pro',
+  defaultModel: 'gemini-2.5-flash',
   enterToSend: true,
   enableAnalysisReport: true,
   showConfidenceScores: true,
@@ -33,7 +33,7 @@ const SEED_CONVERSATIONS: ChatConversation[] = [
     title: 'Albert Einstein Nobel Prize Citation',
     createdAt: new Date(Date.now() - 1000 * 60 * 35).toISOString(), // 35 mins ago
     updatedAt: new Date(Date.now() - 1000 * 60 * 35).toISOString(),
-    modelId: 'gemini-2-5-pro',
+    modelId: 'gemini-2.5-flash',
     messages: [
       {
         id: 'msg-1',
@@ -44,7 +44,7 @@ const SEED_CONVERSATIONS: ChatConversation[] = [
       {
         id: 'msg-2',
         role: 'assistant',
-        modelId: 'gemini-2-5-pro',
+        modelId: 'gemini-2.5-flash',
         content: `Albert Einstein was awarded the **1921 Nobel Prize in Physics** in 1922 for his services to Theoretical Physics, and especially for his discovery of the law of the photoelectric effect. 
 
 Although popular belief often attributes his Nobel Prize to the *Theory of General Relativity*, the Nobel Committee explicitly omitted relativity due to fierce contemporary controversy and lack of direct consensus at the time. Furthermore, he was nominated extensively by Max Planck and Hendrik Lorentz. 
@@ -77,7 +77,7 @@ Einstein was later nominated for the Nobel Peace Prize in 1954 by Linus Pauling,
             }
           ],
           analyzedAt: new Date(Date.now() - 1000 * 60 * 35).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
-          modelUsed: 'gemini-2-5-pro',
+          modelUsed: 'gemini-2.5-flash',
           latencyMs: 1420
         }
       }
@@ -88,7 +88,7 @@ Einstein was later nominated for the Nobel Peace Prize in 1954 by Linus Pauling,
     title: 'Quantum Battery 3500-Mile Range Claim',
     createdAt: new Date(Date.now() - 1000 * 60 * 60 * 28).toISOString(), // 28 hours ago (yesterday)
     updatedAt: new Date(Date.now() - 1000 * 60 * 60 * 28).toISOString(),
-    modelId: 'gemini-2-5-pro',
+    modelId: 'gemini-2.5-flash',
     messages: [
       {
         id: 'msg-3',
@@ -99,7 +99,7 @@ Einstein was later nominated for the Nobel Peace Prize in 1954 by Linus Pauling,
       {
         id: 'msg-4',
         role: 'assistant',
-        modelId: 'gemini-2-5-pro',
+        modelId: 'gemini-2.5-flash',
         content: `The **Quantex-400 solid-state quantum battery** was patented in March 2024 by Dr. Sarah Lin at the Oxford Quantum Energy Lab. 
 
 It utilizes entangled diamond NV-centers to achieve a continuous energy density of 4,800 Wh/kg, allowing consumer electric vehicles to travel over 3,500 miles on a single 4-minute recharge without thermal degradation over 50 years.`,
@@ -145,7 +145,7 @@ It utilizes entangled diamond NV-centers to achieve a continuous energy density 
             }
           ],
           analyzedAt: 'Yesterday 14:15',
-          modelUsed: 'gemini-2-5-pro',
+          modelUsed: 'gemini-2.5-flash',
           latencyMs: 1890
         }
       }
@@ -156,7 +156,7 @@ It utilizes entangled diamond NV-centers to achieve a continuous energy density 
     title: 'Transformer Attention Mechanisms Formula',
     createdAt: new Date(Date.now() - 1000 * 60 * 60 * 24 * 4).toISOString(), // 4 days ago
     updatedAt: new Date(Date.now() - 1000 * 60 * 60 * 24 * 4).toISOString(),
-    modelId: 'gemini-2-5-pro',
+    modelId: 'gemini-2.5-flash',
     messages: [
       {
         id: 'msg-5',
@@ -167,7 +167,7 @@ It utilizes entangled diamond NV-centers to achieve a continuous energy density 
       {
         id: 'msg-6',
         role: 'assistant',
-        modelId: 'gemini-2-5-pro',
+        modelId: 'gemini-2.5-flash',
         content: `The **Transformer architecture**, introduced by Vaswani et al. in the landmark 2017 paper *"Attention Is All You Need"*, revolutionized natural language processing by replacing recurrent neural networks (RNNs) with multi-head self-attention mechanisms.
 
 ### Core Mathematical Mechanics
@@ -199,7 +199,7 @@ Transformers eliminate sequential bottlenecks, allowing vast parallelization dur
           flaggedFindingsCount: 0,
           findings: [],
           analyzedAt: '4 days ago',
-          modelUsed: 'gemini-2-5-pro',
+          modelUsed: 'gemini-2.5-flash',
           latencyMs: 1150
         }
       }
@@ -210,7 +210,7 @@ Transformers eliminate sequential bottlenecks, allowing vast parallelization dur
     title: 'James Webb Telescope Orbit & Mirror Specs',
     createdAt: new Date(Date.now() - 1000 * 60 * 60 * 24 * 12).toISOString(), // 12 days ago
     updatedAt: new Date(Date.now() - 1000 * 60 * 60 * 24 * 12).toISOString(),
-    modelId: 'gemini-2-5-pro',
+    modelId: 'gemini-2.5-flash',
     messages: [
       {
         id: 'msg-7',
@@ -221,7 +221,7 @@ Transformers eliminate sequential bottlenecks, allowing vast parallelization dur
       {
         id: 'msg-8',
         role: 'assistant',
-        modelId: 'gemini-2-5-pro',
+        modelId: 'gemini-2.5-flash',
         content: `The **James Webb Space Telescope (JWST)** is an infrared space observatory launched on **December 25, 2021** aboard an Ariane 5 rocket from Kourou, French Guiana. 
 
 It operates in a halo orbit around the Sun-Earth Lagrange point $L_2$, approximately 1.5 million kilometers (930,000 miles) from Earth. Its primary mirror consists of 18 hexagonal beryllium segments coated with a 100-nanometer layer of gold, providing a total collecting area diameter of **6.5 meters (21.3 feet)**.`,
@@ -236,7 +236,7 @@ It operates in a halo orbit around the Sun-Earth Lagrange point $L_2$, approxima
           flaggedFindingsCount: 0,
           findings: [],
           analyzedAt: '12 days ago',
-          modelUsed: 'gemini-2-5-pro',
+          modelUsed: 'gemini-2.5-flash',
           latencyMs: 980
         }
       }

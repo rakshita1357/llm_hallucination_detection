@@ -1,4 +1,8 @@
-export type ModelId = 'gemini-2-5-pro' | 'gemini-2-5-flash' | 'nvidia-nim-gpt-oss-120b';
+export type ModelId =
+  | 'gemini-2.5-flash'
+  | 'gemini-3.1-flash-lite'
+  | 'nvidia/nemotron-3.5-super-vl-120b-a12b'
+  | 'nvidia/nemotron-3.5-lightning-30b-a3b';
 
 export interface AIModel {
   id: ModelId;

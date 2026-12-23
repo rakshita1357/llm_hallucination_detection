@@ -2,9 +2,20 @@
 
 import json
 import sys
-sys.path.insert(0, "..")
+sys.path.insert(0, ".")
 
 from Backend.modules import call1_run, Claim, _compute_self_confidence
+
+try:
+    import pytest
+
+    @pytest.fixture(autouse=True)
+    def offline_call1(monkeypatch):
+        """Run Call 1 tests deterministically via the offline heuristic fallback."""
+        monkeypatch.delenv("GOOGLE_API_KEY", raising=False)
+        yield
+except ImportError:
+    pass
 
 
 def test_schema_validation():

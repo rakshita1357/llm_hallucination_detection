@@ -5,6 +5,7 @@ and user authentication dependencies.
 """
 
 import os
+import uuid
 from datetime import datetime, timedelta, timezone
 from typing import Optional
 
@@ -99,9 +100,18 @@ async def get_current_user(
             headers={"WWW-Authenticate": "Bearer"},
         )
 
+    try:
+        user_uuid = uuid.UUID(str(token_data.user_id))
+    except (ValueError, TypeError):
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid token user ID",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+
     async with get_session() as session:
         user_repo = UserRepository(session)
-        user = await user_repo.get_by_id(token_data.user_id)
+        user = await user_repo.get_by_id(user_uuid)
         if user is None:
             raise HTTPException(
                 status_code=status.HTTP_401_UNAUTHORIZED,
@@ -121,6 +131,10 @@ async def get_current_user_optional(
     token_data = decode_access_token(credentials.credentials)
     if token_data is None:
         return None
+    try:
+        user_uuid = uuid.UUID(str(token_data.user_id))
+    except (ValueError, TypeError):
+        return None
     async with get_session() as session:
         user_repo = UserRepository(session)
-        return await user_repo.get_by_id(token_data.user_id)
+        return await user_repo.get_by_id(user_uuid)

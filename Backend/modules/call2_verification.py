@@ -1,116 +1,84 @@
 """Call 2 – Batched verification of claims.
 
-This module implements the second LLM call of the MVP pipeline:
-* It receives a list of claim dictionaries (the output of `call1_decomposition`
-  possibly enriched by `retrieval.retrieve_for_claims`).
-* Claims are grouped into batches of up to 20 items to respect the hard cap.
-* For each batch a single Gemini request is made with a structured prompt that
-  asks the model to verify each claim based on the supplied evidence snippets.
-* The model must return a JSON object of the form:
-
-```json
-{"verdicts": [{"id": "c1", "verdict": "supported"}, ...]}
-```
-
-* The function merges the returned verdicts back onto the original claim objects
-  (adding a ``verdict`` key) and returns the enriched list.
-
-If the Gemini API key is not configured, a deterministic fallback is used:
-* Every claim receives the verdict ``insufficient_evidence`` – this mirrors the
-  behavior expected when retrieval yields no evidence.
-
-Migrated to the modern `google-genai` SDK (via Backend.modules.genai_client)
-with thinking_budget=0, so the full max_output_tokens budget goes to the
-visible JSON output instead of being silently consumed by internal
-"thinking" tokens.
+Provides shared verification prompts/formatting and a Gemini-backed batched
+verifier (`call2_verify`). The primary production pipeline uses
+`Backend.modules.nim_verification.verify_claims`, which runs a parallel
+multi-model ensemble (NVIDIA NIM + Google Gemini) sharing these prompts.
 """
 
 from __future__ import annotations
 
 import json
-import os
 import re
+from typing import Dict, List
+
 from Backend.modules import metrics
 from Backend.modules.genai_client import generate as genai_generate, get_client as genai_get_client
-from typing import List, Dict, Optional
 
 GEMINI_MODEL_NAME = "gemini-2.5-flash"
 
 
 def _get_llm_client(model_name: str):
-    """Return a truthy marker if the given model name is usable, else None.
-
-    Supports:
-    - "gemini" – checks that a genai client can be constructed (API key present).
-    - Other models are not supported in this module; verification should use
-      openrouter_verification.verify_claims instead.
-    """
+    """Return a truthy marker if the given model name is usable, else None."""
     model_name = model_name.lower()
     if model_name == "gemini":
         return genai_get_client()
-    # Other models (nemotron, glm, inkling) are handled via OpenRouter in
-    # openrouter_verification.py. This module only supports Gemini directly.
     return None
 
 
 # ---------------------------------------------------------------------------
-# Prompt construction helpers
+# Prompt construction helpers (shared with nim_verification)
 # ---------------------------------------------------------------------------
 
-_SYSTEM_PROMPT = """You are an AI assistant that verifies factual claims based on provided evidence.
-For each claim you must output a JSON object with the following schema:
+_SYSTEM_PROMPT = """You are a precise factual claim verifier. Verify each claim against the provided evidence snippets.
+Output ONLY a valid JSON object matching this exact schema (no markdown fences or commentary outside JSON):
 
-{\"verdicts\": [{\"id\": <claim_id>, \"verdict\": <one of \"supported\", \"refuted\", \"insufficient_evidence\">}, ...]}
+{"verdicts": [{"id": "<claim_id>", "verdict": "<supported|refuted|insufficient_evidence>", "reason": "<concise 1-sentence justification>"}]}
 
-Follow these rules:
-1. Use only the evidence supplied for a claim when deciding the verdict.
-2. If the evidence directly supports the claim, output "supported".
-3. If the evidence directly contradicts the claim, output "refuted".
-4. If the evidence is missing, ambiguous, or does not address the claim, output "insufficient_evidence".
-5. Do **not** fabricate evidence – rely solely on the snippets given.
+Rules:
+1. Rely ONLY on the evidence supplied for each claim — do not invent external sources.
+2. Output "supported" if the evidence confirms the claim's core factual meaning (including equivalent ranges, paraphrases, or confirming a claimed hoax/non-existence).
+3. Output "refuted" if the evidence directly contradicts the claim (wrong numbers, entities, dates, or assertions).
+4. Output "insufficient_evidence" if the evidence is empty, off-topic, or does not address the claim.
+5. Every claim ID in the input MUST appear exactly once in "verdicts" with a concise 1-sentence "reason".
 """
 
 
 def _format_claim_batch(claims: List[Dict]) -> str:
-    """Create a user‑prompt string describing a batch of claims.
-
-    The format is deliberately simple so the LLM can reliably parse it.
-    Each claim is rendered as:
-ID: <id>
-Claim: <text>
-Evidence:
-- <snippet 1>
-- <snippet 2>
-    Blank lines separate claims.
-    """
+    """Create a user-prompt string describing a batch of claims and their evidence."""
     parts: List[str] = []
     for claim in claims:
         claim_id = claim.get("id", "")
         claim_text = claim.get("text", "")
         evidence = claim.get("evidence", [])
-        # Ensure evidence is a list of dicts with a "snippet" key.
-        snippets = [e.get("snippet", "") for e in evidence if isinstance(e, dict)]
+        snippets = [
+            e.get("snippet", "").strip()
+            for e in evidence
+            if isinstance(e, dict) and e.get("snippet", "").strip()
+        ]
         evidence_block = "\n".join(f"- {s}" for s in snippets) if snippets else "(none)"
         parts.append(
             f"ID: {claim_id}\nClaim: {claim_text}\nEvidence:\n{evidence_block}\n"
         )
     return "\n".join(parts)
 
+
 # ---------------------------------------------------------------------------
-# Core verification logic
+# Core Gemini verification logic
 # ---------------------------------------------------------------------------
 
 def _verify_batch(claims_batch: List[Dict], verification_model: str = "gemini") -> List[Dict]:
-    """Verify a single batch of up to 20 claims using Gemini.
-
-    Returns a list of ``{"id": ..., "verdict": ...}`` dictionaries.
-    If the LLM call fails or returns malformed JSON, the function falls back
-    to a heuristic based on ``self_confidence`` when available.
-    """
+    """Verify a single batch of up to 20 claims using Gemini."""
     client = _get_llm_client(verification_model)
     if client is None:
-        # No client – deterministic fallback.
-        return [{"id": c.get("id", ""), "verdict": "insufficient_evidence"} for c in claims_batch]
+        return [
+            {
+                "id": c.get("id", ""),
+                "verdict": "insufficient_evidence",
+                "reason": "Verification model unavailable.",
+            }
+            for c in claims_batch
+        ]
 
     user_prompt = _format_claim_batch(claims_batch)
     attempt = 0
@@ -121,12 +89,11 @@ def _verify_batch(claims_batch: List[Dict], verification_model: str = "gemini") 
                 model=GEMINI_MODEL_NAME,
                 prompt=_SYSTEM_PROMPT + "\n\n" + user_prompt,
                 temperature=0.0,
-                max_output_tokens=3000,
+                max_output_tokens=2048,
                 thinking_budget=0,
             )
             content = (response.text if response is not None else "") or ""
 
-            # Strip markdown code fences if present (same issue seen in Call 1).
             cleaned = content.strip()
             if cleaned.startswith("```"):
                 cleaned = re.sub(r"^```[a-zA-Z]*\n?", "", cleaned)
@@ -143,7 +110,6 @@ def _verify_batch(claims_batch: List[Dict], verification_model: str = "gemini") 
             print(f"[CALL2 VERIFY FAILED] attempt {attempt + 1}: {e!r}")
         attempt += 1
 
-    # Fallback heuristic – rely on self_confidence if present.
     fallback = []
     for c in claims_batch:
         conf = c.get("self_confidence")
@@ -156,51 +122,46 @@ def _verify_batch(claims_batch: List[Dict], verification_model: str = "gemini") 
                 verdict = "insufficient_evidence"
         else:
             verdict = "insufficient_evidence"
-        fallback.append({"id": c.get("id", ""), "verdict": verdict})
+        fallback.append({"id": c.get("id", ""), "verdict": verdict, "reason": ""})
     return fallback
 
 
-def call2_verify(claims: List[Dict], batch_size: int = 20, verification_model: str = "gemini") -> List[Dict]:
-    """Public API – verify all claims, respecting the hard batch limit.
-
-    Parameters
-    ----------
-    claims:
-        List of claim dictionaries. Each claim may optionally contain an ``evidence``
-        key (produced by :pymod:`modules.retrieval`).
-    batch_size:
-        Maximum number of claims to send in a single LLM request. The default of 20
-        matches the requirement.
-
-    Returns
-    -------
-    List[Dict]
-        The input claims enriched with a new ``verdict`` field.
-    """
+def call2_verify(
+    claims: List[Dict], batch_size: int = 20, verification_model: str = "gemini"
+) -> List[Dict]:
+    """Verify all claims in batches of up to *batch_size*."""
     if not claims:
         return []
 
     enriched: List[Dict] = []
-    # Process in batches.
     for i in range(0, len(claims), batch_size):
         batch = claims[i : i + batch_size]
         verdicts = _verify_batch(batch, verification_model)
-        # Build a lookup for quick association.
-        verdict_map = {v.get("id", ""): v.get("verdict", "insufficient_evidence") for v in verdicts}
+        verdict_map = {
+            v.get("id", ""): (
+                v.get("verdict", "insufficient_evidence"),
+                v.get("reason", v.get("explanation", "")),
+            )
+            for v in verdicts
+            if isinstance(v, dict)
+        }
         for claim in batch:
-            claim_copy = dict(claim)  # avoid mutating the caller's dicts
-            claim_copy["verdict"] = verdict_map.get(claim.get("id", ""), "insufficient_evidence")
+            claim_copy = dict(claim)
+            verdict, reason = verdict_map.get(
+                claim.get("id", ""), ("insufficient_evidence", "")
+            )
+            claim_copy["verdict"] = verdict
+            if reason:
+                claim_copy["reason"] = reason
             enriched.append(claim_copy)
     return enriched
 
-# ---------------------------------------------------------------------------
-# Simple CLI for manual testing
-# ---------------------------------------------------------------------------
+
 if __name__ == "__main__":
     import sys
 
     if len(sys.argv) < 2:
-        print("Usage: python -m modules.call2_verification <claims_json_file>")
+        print("Usage: python -m Backend.modules.call2_verification <claims_json_file>")
         sys.exit(1)
     path = sys.argv[1]
     with open(path, "r", encoding="utf-8") as f:

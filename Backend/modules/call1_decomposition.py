@@ -176,6 +176,7 @@ Rules:
 4. If needs_retrieval is true, provide a search_query string; if needs_retrieval is false, set search_query to null.
 5. Output MUST be a valid JSON object with a single key "claims" mapping to an array of claim objects.
 6. Do not include any reasoning, explanation, or text outside the JSON.
+7. Produce AT MOST 20 claims total, even if the answer is long. Merge closely related facts into a single claim instead of splitting every item of a list into its own claim (e.g., "The Green Revolution provided seeds, fertilizer, irrigation, and credit" should be ONE claim, not four). Prioritize the most significant, independently checkable factual assertions over exhaustive coverage.
 
 Format your response as a single JSON object:
 {"claims": [{"id": "c1", "text": "...", "self_confidence": 0.8, "needs_retrieval": true, "search_query": "..."}]}
@@ -205,16 +206,8 @@ Decompose this answer into atomic claims following the format above.
             return None
 
         content = response.text or ""
-        try:
-            print(f"[CALL1 DEBUG] finish_reason: {response.candidates[0].finish_reason}")
-            print(f"[CALL1 DEBUG] usage_metadata: {response.usage_metadata}")
-        except Exception as _dbg_e:
-            print(f"[CALL1 DEBUG] could not read finish_reason/usage: {_dbg_e!r}")
-        print(f"[CALL1 DEBUG] raw response.text repr: {content!r}")
 
-        # Strip markdown code fences (```json ... ``` or ``` ... ```) if present,
-        # since Gemini sometimes wraps JSON output in them regardless of the
-        # "no text outside JSON" instruction in the prompt.
+        # Strip markdown code fences (```json ... ``` or ``` ... ```) if present
         cleaned = content.strip()
         if cleaned.startswith("```"):
             cleaned = re.sub(r"^```[a-zA-Z]*\n?", "", cleaned)
@@ -254,10 +247,9 @@ def _fallback_rule_based(question: str, answer_text: str, token_logprobs: Option
     claims: List = []
     for i, claim_text in enumerate(raw_claims, start=1):
         confidence = _compute_self_confidence(claim_text)
-        # Always retrieve evidence for factual claims; self_confidence influences
-        # verification weighting, not retrieval gating.
-        needs_retrieval = True
-        search_query = _generate_search_query(claim_text)
+        # Retrieve evidence unless heuristic confidence is clearly high (>= 0.65)
+        needs_retrieval = confidence < 0.65
+        search_query = _generate_search_query(claim_text) if needs_retrieval else None
 
         claim = Claim(
             id=f"c{i}",

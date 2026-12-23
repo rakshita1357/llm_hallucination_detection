@@ -1,32 +1,30 @@
-"""Residual‑claim escalation (Phase 3 – P3.2).
+"""Residual-claim escalation (Phase 3 – P3.2).
 
-The escalation step invokes a *different* model (or heuristic) on the residual
-claims identified by ``identify_residual_claims``. In a real system this would be
-a call to a second LLM provider; here we implement a deterministic fallback that
-behaves differently from the primary pipeline.
-
-Constraints:
-* The residual set must not exceed ~15% of the total claim count. If it does,
-  a warning is logged (via ``print``) but the function still proceeds – a real
-  deployment could abort or truncate.
-* The function returns a list of dictionaries, each containing the original claim
-  ``id`` and a new ``escalated_verdict`` field (``"supported"`` or ``"refuted"``).
-  The heuristic simply looks for negation/uncertainty cues to decide.
+Escalates borderline residual claims identified by ``identify_residual_claims``
+with a 15% cap warning. Uses hedging-cue heuristics as a fast offline fallback
+without falsely flagging true negative statements (e.g. "X did not happen").
 """
 
 from __future__ import annotations
 
-from typing import List, Dict
+from typing import Dict, List
 
-# Simple cue list that tends to indicate a claim is less certain.
-_UNCERTAIN_CUES = {"not", "never", "maybe", "perhaps", "possible", "could", "unlikely"}
+# Hedging / speculation cues (deliberately excludes factual negations like "not"/"never")
+_UNCERTAIN_CUES = {
+    "maybe",
+    "perhaps",
+    "possibly",
+    "possible",
+    "might",
+    "could",
+    "unlikely",
+    "allegedly",
+    "rumored",
+}
 
 
 def _heuristic_escalation(claim: Dict) -> str:
-    """Return ``"refuted"`` if the claim text contains uncertain cues, else ``"supported"``.
-    This deterministic rule provides a different behavior from the primary
-    verification step, emulating a second model.
-    """
+    """Return ``"refuted"`` if the claim uses speculative hedging cues, else ``"supported"``."""
     text = claim.get("text", "").lower()
     tokens = set(text.split())
     if tokens & _UNCERTAIN_CUES:
@@ -39,32 +37,14 @@ def escalate_residual_claims(
     residual_claims: List[Dict],
     max_fraction: float = 0.15,
 ) -> List[Dict]:
-    """Escalate residual claims using a secondary heuristic/model.
-
-    Parameters
-    ----------
-    all_claims:
-        Full list of claim dictionaries after graph propagation.
-    residual_claims:
-        Sub‑set returned by ``identify_residual_claims``.
-    max_fraction:
-        Upper bound on the proportion of residual claims allowed before a
-        warning is emitted (default 15%).
-
-    Returns
-    -------
-    List[Dict]
-        Each entry contains ``id`` and ``escalated_verdict``. The original
-        claim dictionary is left untouched; callers can merge the result as
-        needed.
-    """
+    """Escalate residual claims while monitoring the 15% cap."""
     if not residual_claims:
         return []
     total = len(all_claims)
     if total > 0 and len(residual_claims) / total > max_fraction:
         print(
             f"[Escalation warning] Residual set size {len(residual_claims)}/{total} "
-            f"exceeds {max_fraction*100:.0f}% – consider reviewing the cap."
+            f"exceeds {max_fraction * 100:.0f}% – consider reviewing the cap."
         )
     escalated: List[Dict] = []
     for rc in residual_claims:

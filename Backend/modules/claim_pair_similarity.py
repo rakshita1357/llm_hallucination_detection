@@ -43,7 +43,10 @@ def _get_transformer():
     global _transformer
     if _transformer is None:
         if _HAS_SENTENCE_TRANSFORMERS:
-            _transformer = SentenceTransformer("all-MiniLM-L6-v2")
+            try:
+                _transformer = SentenceTransformer("all-MiniLM-L6-v2", local_files_only=True)
+            except Exception:
+                _transformer = SentenceTransformer("all-MiniLM-L6-v2")
         else:
             _transformer = None
     return _transformer

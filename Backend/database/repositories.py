@@ -97,13 +97,14 @@ class ChatSessionRepository:
         await self.session.refresh(chat_session)
         return chat_session
 
-    async def get_by_id(self, session_id: uuid.UUID) -> Optional[ChatSession]:
-        """Get chat session by ID with messages loaded."""
-        result = await self.session.execute(
-            select(ChatSession)
-            .options(selectinload(ChatSession.messages))
-            .where(ChatSession.id == session_id)
-        )
+    async def get_by_id(
+        self, session_id: uuid.UUID, include_messages: bool = False
+    ) -> Optional[ChatSession]:
+        """Get chat session by ID (optionally loading messages)."""
+        stmt = select(ChatSession).where(ChatSession.id == session_id)
+        if include_messages:
+            stmt = stmt.options(selectinload(ChatSession.messages))
+        result = await self.session.execute(stmt)
         return result.scalar_one_or_none()
 
     async def get_by_user(
@@ -121,6 +122,24 @@ class ChatSessionRepository:
             .offset(offset)
         )
         return list(result.scalars().all())
+
+    async def get_by_user_with_counts(
+        self,
+        user_id: uuid.UUID,
+        limit: int = 50,
+        offset: int = 0,
+    ) -> list[tuple[ChatSession, int]]:
+        """Get chat sessions with message counts in a single SQL query."""
+        result = await self.session.execute(
+            select(ChatSession, func.count(Message.id))
+            .outerjoin(Message, Message.session_id == ChatSession.id)
+            .where(ChatSession.user_id == user_id)
+            .group_by(ChatSession.id)
+            .order_by(ChatSession.updated_at.desc())
+            .limit(limit)
+            .offset(offset)
+        )
+        return [(row[0], int(row[1])) for row in result.all()]
 
     async def update(self, chat_session: ChatSession) -> ChatSession:
         """Update chat session."""
@@ -178,9 +197,14 @@ class MessageRepository:
         limit: int = 100,
         offset: int = 0,
     ) -> list[Message]:
-        """Get messages for a session, ordered by creation time."""
+        """Get messages for a session (with verification reports, claims, and evidence)."""
         result = await self.session.execute(
             select(Message)
+            .options(
+                selectinload(Message.verification_report)
+                .selectinload(VerificationReport.claims)
+                .selectinload(VerificationClaim.evidence_sources)
+            )
             .where(Message.session_id == session_id)
             .order_by(Message.created_at.asc())
             .limit(limit)

@@ -1,20 +1,16 @@
 """Answer generation module — responsible for generating original LLM answers.
 
-This module is designed to be independent from the decomposition pipeline
-(modules.call1_decomposition). It produces the original LLM answer together
-with token-level metadata required by P1.2 (token logprob entropy computation).
+Produces the original LLM answer together with token-level metadata required
+by P1.2 (token logprob entropy computation). Always returns a dictionary with
+the same keys even when the real LLM is not configured.
 
-The interface is deliberately structured so that the returned dict always has
-the same keys, even when the real LLM is not configured. This allows Call 1
-and other consumers to always rely on a consistent interface without None-
-checking for every field.
-
-Generation backends:
-    - Gemini (Google) — via Backend.modules.genai_client (google-genai SDK,
-      thinking_budget=0 to avoid truncation from internal thinking tokens).
-    - NVIDIA NIM (OpenAI-compatible endpoint) — serves openai/gpt-oss-120b
-      and other NIM-hosted models via the standard OpenAI SDK pointed at
-      NVIDIA's base_url.
+Active generation backends (verified live):
+    - Google Gemini via Backend.modules.genai_client (`gemini-2.5-flash`,
+      `gemini-3.1-flash-lite`)
+    - NVIDIA NIM (OpenAI-compatible endpoint, `enable_thinking=False` for low
+      latency and non-empty visible content):
+      `nvidia/nemotron-3.5-super-vl-120b-a12b`,
+      `nvidia/nemotron-3.5-lightning-30b-a3b`
 """
 
 from __future__ import annotations
@@ -29,10 +25,30 @@ from Backend.modules.genai_client import generate as genai_generate
 
 load_dotenv()
 
-# Model names — change here once, used everywhere in this module.
+# Active default model names
 GEMINI_MODEL_NAME = "gemini-2.5-flash"
-NVIDIA_NIM_MODEL_NAME = "openai/gpt-oss-120b"
+NVIDIA_NIM_MODEL_NAME = "nvidia/nemotron-3.5-super-vl-120b-a12b"
 NVIDIA_NIM_BASE_URL = "https://integrate.api.nvidia.com/v1"
+
+# Map UI / legacy / retired model IDs to active live endpoints
+_GEMINI_MODEL_ALIASES: Dict[str, str] = {
+    "gemini-2.5-flash": "gemini-2.5-flash",
+    "gemini-2-5-flash": "gemini-2.5-flash",
+    "gemini-2.5-pro": "gemini-2.5-flash",      # 2.5-pro deprecated for new keys
+    "gemini-2-5-pro": "gemini-2.5-flash",
+    "gemini-3.1-flash-lite": "gemini-3.1-flash-lite",
+    "gemini-3-1-flash-lite": "gemini-3.1-flash-lite",
+    "gemini-3.6-flash": "gemini-2.5-flash",    # avoid 30s+ latency
+    "gemini-3-1-pro": "gemini-2.5-flash",
+}
+
+_NIM_MODEL_ALIASES: Dict[str, str] = {
+    "nvidia/nemotron-3.5-super-vl-120b-a12b": "nvidia/nemotron-3.5-super-vl-120b-a12b",
+    "nvidia/nemotron-3.5-lightning-30b-a3b": "nvidia/nemotron-3.5-lightning-30b-a3b",
+    # Legacy retired models mapped to fast active equivalents
+    "nvidia/nemotron-3-super-120b-a12b": "nvidia/nemotron-3.5-super-vl-120b-a12b",
+    "google/gemma-4-31b-it": "nvidia/nemotron-3.5-lightning-30b-a3b",
+}
 
 
 def _get_google_api_key() -> Optional[str]:
@@ -42,7 +58,7 @@ def _get_google_api_key() -> Optional[str]:
 
 def _get_nvidia_nim_api_key() -> Optional[str]:
     """Read the NVIDIA NIM API key from the environment; never hard-code it."""
-    return os.getenv("NVIDIA_NIM_API")
+    return os.getenv("NVIDIA_NIM_API") or os.getenv("NVIDIA_NIM_API_2")
 
 
 def _fallback_answer(question: str) -> str:
@@ -71,15 +87,10 @@ def _fallback_answer(question: str) -> str:
     return "I couldn't determine an answer; please rephrase your question."
 
 
-def _call_gemini_generate(question: str) -> Dict[str, Any]:
-    """Call Gemini to generate an answer via the google-genai SDK.
-
-    Returns a dict with answer_text, token_ids, logprobs, offsets, and metadata.
-    Note: Gemini does not provide token-level logprobs in the same way as OpenAI.
-    Raises if the API key is missing or the call fails.
-    """
+def _call_gemini_generate(question: str, model_name: str = GEMINI_MODEL_NAME) -> Dict[str, Any]:
+    """Call Gemini to generate an answer via the google-genai SDK."""
     response = genai_generate(
-        model=GEMINI_MODEL_NAME,
+        model=model_name,
         prompt=question,
         temperature=0.7,
         max_output_tokens=2048,
@@ -89,11 +100,8 @@ def _call_gemini_generate(question: str) -> Dict[str, Any]:
     if response is None:
         raise RuntimeError("GOOGLE_API_KEY not configured")
 
-    # Extract the answer text
-    answer_text = response.text or ""
+    answer_text = (response.text or "").strip()
 
-    # Note: Gemini does not provide token-level logprobs in the same format as OpenAI
-    # Return placeholder values for token metadata
     token_ids: List[int] = []
     token_logprobs: List[float] = []
     offsets: List[Tuple[int, int]] = []
@@ -105,30 +113,38 @@ def _call_gemini_generate(question: str) -> Dict[str, Any]:
         "offsets": offsets,
         "generation_successful": True,
         "metadata": {
-            "model": GEMINI_MODEL_NAME,
+            "model": model_name,
             "question": question,
             "api_key_present": True,
             "note": "Token logprobs not available from Gemini API",
-            "thoughts_token_count": getattr(response.usage_metadata, "thoughts_token_count", None),
+            "thoughts_token_count": getattr(
+                getattr(response, "usage_metadata", None),
+                "thoughts_token_count",
+                None,
+            ),
         },
     }
 
 
-def generate_answer(question: str, generation_model: str = "gemini-2.5-flash") -> Dict[str, Any]:
-    """Generate an LLM answer to the given question using the selected generation model.
+def generate_answer(
+    question: str, generation_model: Optional[str] = GEMINI_MODEL_NAME
+) -> Dict[str, Any]:
+    """Generate an LLM answer using the selected generation model.
 
-    Supports Gemini (Google) and NVIDIA NIM (OpenAI-compatible, e.g. openai/gpt-oss-120b).
-    If the required API key or library is missing, falls back to a deterministic
-    placeholder answer.
+    Supports Google Gemini and NVIDIA NIM models. Maps legacy/retired model
+    IDs to active fast replacements and falls back cleanly when API keys are
+    unavailable.
     """
-    model_key = generation_model.lower()
+    requested_model = (generation_model or GEMINI_MODEL_NAME).strip()
+    model_key = requested_model.lower()
+
     # -------------------------------------------------
     # Gemini generation path
     # -------------------------------------------------
-    if "gemini" in model_key:
+    if model_key in _GEMINI_MODEL_ALIASES or "gemini" in model_key:
+        resolved_model = _GEMINI_MODEL_ALIASES.get(model_key, GEMINI_MODEL_NAME)
         api_key = _get_google_api_key()
         if not api_key:
-            # Fallback placeholder answer
             answer_text = _fallback_answer(question)
             print("[GEMINI CALL SKIPPED] GOOGLE_API_KEY not configured")
             return {
@@ -139,15 +155,14 @@ def generate_answer(question: str, generation_model: str = "gemini-2.5-flash") -
                 "generation_successful": False,
                 "metadata": {
                     "reason": "GOOGLE_API_KEY_not_configured",
-                    "model": GEMINI_MODEL_NAME,
+                    "model": resolved_model,
                     "question": question,
                 },
             }
         try:
-            return _call_gemini_generate(question)
+            return _call_gemini_generate(question, resolved_model)
         except Exception as e:
-            # Provide a sentence fallback instead of None so the pipeline can extract claims
-            print(f"[GEMINI CALL FAILED] {e!r}")
+            print(f"[GEMINI CALL FAILED] model={resolved_model!r} err={e!r}")
             fallback_text = _fallback_answer(question)
             return {
                 "answer_text": fallback_text,
@@ -157,29 +172,36 @@ def generate_answer(question: str, generation_model: str = "gemini-2.5-flash") -
                 "generation_successful": False,
                 "metadata": {
                     "reason": f"gemini_call_failed: {e}",
-                    "model": GEMINI_MODEL_NAME,
+                    "model": resolved_model,
                     "question": question,
                 },
             }
+
     # -------------------------------------------------
     # NVIDIA NIM generation path (OpenAI-compatible endpoint)
-    # Serves models like "openai/gpt-oss-120b". Triggered by "gpt", "nim",
-    # or "nvidia" appearing in the requested model string.
     # -------------------------------------------------
-    if "gpt" in model_key or "nim" in model_key or "nvidia" in model_key:
+    if (
+        model_key in _NIM_MODEL_ALIASES
+        or "gpt" in model_key
+        or "nim" in model_key
+        or "nvidia" in model_key
+        or "nemotron" in model_key
+        or "gemma" in model_key
+    ):
+        resolved_model = _NIM_MODEL_ALIASES.get(model_key, NVIDIA_NIM_MODEL_NAME)
         try:
             from openai import OpenAI
         except Exception:
             print("[OPENAI PACKAGE NOT AVAILABLE]")
             return {
-                "answer_text": None,
+                "answer_text": _fallback_answer(question),
                 "token_ids": None,
                 "logprobs": None,
                 "offsets": None,
                 "generation_successful": False,
                 "metadata": {
                     "reason": "openai_package_not_available",
-                    "model": NVIDIA_NIM_MODEL_NAME,
+                    "model": resolved_model,
                     "question": question,
                 },
             }
@@ -187,26 +209,35 @@ def generate_answer(question: str, generation_model: str = "gemini-2.5-flash") -
         if not api_key:
             print("[NVIDIA NIM CALL SKIPPED] NVIDIA_NIM_API not configured")
             return {
-                "answer_text": None,
+                "answer_text": _fallback_answer(question),
                 "token_ids": None,
                 "logprobs": None,
                 "offsets": None,
                 "generation_successful": False,
                 "metadata": {
                     "reason": "NVIDIA_NIM_API_not_configured",
-                    "model": NVIDIA_NIM_MODEL_NAME,
+                    "model": resolved_model,
                     "question": question,
                 },
             }
         try:
-            client = OpenAI(api_key=api_key, base_url=NVIDIA_NIM_BASE_URL)
+            client = OpenAI(
+                api_key=api_key,
+                base_url=NVIDIA_NIM_BASE_URL,
+                timeout=30.0,
+                max_retries=1,
+            )
             response = client.chat.completions.create(
-                model=NVIDIA_NIM_MODEL_NAME,
+                model=resolved_model,
                 messages=[{"role": "user", "content": question}],
                 temperature=0.7,
                 max_tokens=2048,
+                extra_body={"chat_template_kwargs": {"enable_thinking": False}},
             )
-            answer_text = response.choices[0].message.content.strip()
+            raw_content = response.choices[0].message.content
+            answer_text = (raw_content or "").strip()
+            if not answer_text:
+                raise RuntimeError(f"NIM model {resolved_model} returned empty content")
             return {
                 "answer_text": answer_text,
                 "token_ids": None,
@@ -214,39 +245,45 @@ def generate_answer(question: str, generation_model: str = "gemini-2.5-flash") -
                 "offsets": None,
                 "generation_successful": True,
                 "metadata": {
-                    "model": NVIDIA_NIM_MODEL_NAME,
+                    "model": resolved_model,
                     "question": question,
                     "api_key_present": True,
                 },
             }
         except Exception as e:
-            print(f"[NVIDIA NIM CALL FAILED] {e!r}")
+            print(f"[NVIDIA NIM CALL FAILED] model={resolved_model!r} err={e!r}")
+            # Fall back to Gemini if available before falling back to static answer
+            if _get_google_api_key():
+                try:
+                    return _call_gemini_generate(question, GEMINI_MODEL_NAME)
+                except Exception:
+                    pass
             return {
-                "answer_text": None,
+                "answer_text": _fallback_answer(question),
                 "token_ids": None,
                 "logprobs": None,
                 "offsets": None,
                 "generation_successful": False,
                 "metadata": {
                     "reason": f"nvidia_nim_call_failed: {e}",
-                    "model": NVIDIA_NIM_MODEL_NAME,
+                    "model": resolved_model,
                     "question": question,
                 },
             }
+
     # -------------------------------------------------
     # Unknown or unsupported generation model – fallback
     # -------------------------------------------------
-    print(f"[UNSUPPORTED GENERATION MODEL] {generation_model!r}")
-    answer_text = None
+    print(f"[UNSUPPORTED GENERATION MODEL] {requested_model!r}")
     return {
-        "answer_text": answer_text,
+        "answer_text": _fallback_answer(question),
         "token_ids": None,
         "logprobs": None,
         "offsets": None,
         "generation_successful": False,
         "metadata": {
             "reason": "unsupported_generation_model",
-            "model": generation_model,
+            "model": requested_model,
             "question": question,
         },
     }

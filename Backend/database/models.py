@@ -102,7 +102,6 @@ class User(Base):
         "ChatSession",
         back_populates="user",
         cascade="all, delete-orphan",
-        lazy="selectin",
     )
 
     def __repr__(self) -> str:
@@ -145,7 +144,6 @@ class ChatSession(Base):
         "Message",
         back_populates="session",
         cascade="all, delete-orphan",
-        lazy="selectin",
         order_by="Message.created_at",
     )
 
@@ -193,7 +191,6 @@ class Message(Base):
         back_populates="message",
         cascade="all, delete-orphan",
         uselist=False,
-        lazy="selectin",
     )
 
     # Indexes
@@ -245,7 +242,6 @@ class VerificationReport(Base):
         "VerificationClaim",
         back_populates="report",
         cascade="all, delete-orphan",
-        lazy="selectin",
         order_by="VerificationClaim.created_at",
     )
 
@@ -293,7 +289,6 @@ class VerificationClaim(Base):
         "VerificationEvidence",
         back_populates="claim",
         cascade="all, delete-orphan",
-        lazy="selectin",
     )
 
     # Constraints

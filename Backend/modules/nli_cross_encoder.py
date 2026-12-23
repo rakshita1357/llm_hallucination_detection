@@ -46,8 +46,11 @@ def _get_cross_encoder() -> "CrossEncoder | None":
     """
     global _cross_encoder
     if _cross_encoder is None and _HAS_CROSS_ENCODER:
-        # ``cross-encoder/nli-roberta-base`` is a compact, high‑quality NLI model.
-        _cross_encoder = CrossEncoder("cross-encoder/nli-roberta-base")
+        # Try cached local weights first to avoid HF Hub network round-trips
+        try:
+            _cross_encoder = CrossEncoder("cross-encoder/nli-roberta-base", local_files_only=True)
+        except Exception:
+            _cross_encoder = CrossEncoder("cross-encoder/nli-roberta-base")
     return _cross_encoder
 
 
