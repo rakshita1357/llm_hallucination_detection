@@ -4,7 +4,7 @@ Runs a fast, active, cross-lab 3-model ensemble concurrently and aggregates
 per-claim verdicts via majority voting:
     - nvidia/nemotron-3.5-lightning-30b-a3b  (NVIDIA NIM, ~1.6s, thinking disabled)
     - nvidia/nemotron-3.5-super-vl-120b-a12b (NVIDIA NIM, ~2.9s, thinking disabled)
-    - gemini:gemini-3.1-flash-lite           (Google Gemini, ~2.1s, distinct lab)
+    - gemini:gemini-3.5-flash-lite           (Google Gemini, ~2.3s, distinct lab)
 
 Key improvements:
 1. Replaced discontinued 410-Gone models (`google/gemma-4-31b-it` and
@@ -38,8 +38,11 @@ NVIDIA_NIM_BASE_URL = "https://integrate.api.nvidia.com/v1"
 VERIFICATION_MODEL_IDS = [
     "nvidia/nemotron-3.5-lightning-30b-a3b",
     "nvidia/nemotron-3.5-super-vl-120b-a12b",
-    "gemini:gemini-3.1-flash-lite",
+    "gemini:gemini-3.5-flash-lite",
 ]
+
+# Fallback Gemini verifier on the same GOOGLE_API_KEY if primary hits transient 503/overload
+_GEMINI_VERIFY_FALLBACK_MODEL = "gemini-2.5-flash"
 
 _VALID_VERDICTS = {"supported", "refuted", "insufficient_evidence"}
 
@@ -61,26 +64,45 @@ def call_nim_model(
     # Cross-lab Google Gemini verifier path
     if model_id.startswith("gemini:"):
         gemini_model = model_id.split(":", 1)[1]
-        try:
-            resp = genai_generate(
-                model=gemini_model,
-                prompt=system_prompt + "\n\n" + user_prompt,
-                temperature=0.0,
-                max_output_tokens=2048,
-                thinking_budget=0,
-            )
-            metrics.add_latency(time.perf_counter() - start)
-            if resp is None:
+        models_to_try = [gemini_model]
+        if gemini_model != _GEMINI_VERIFY_FALLBACK_MODEL:
+            models_to_try.append(_GEMINI_VERIFY_FALLBACK_MODEL)
+
+        for idx, candidate_model in enumerate(models_to_try):
+            try:
+                resp = genai_generate(
+                    model=candidate_model,
+                    prompt=system_prompt + "\n\n" + user_prompt,
+                    temperature=0.0,
+                    max_output_tokens=2048,
+                    thinking_budget=0,
+                )
+                if resp is None:
+                    metrics.add_latency(time.perf_counter() - start)
+                    return None
+                content = (resp.text or "").strip()
+                if not content:
+                    print(
+                        f"[VERIFY FAILED] model='gemini:{candidate_model}' returned empty content"
+                    )
+                    if idx + 1 < len(models_to_try):
+                        print(
+                            f"[VERIFY FALLBACK] switching Gemini verifier to 'gemini:{models_to_try[idx + 1]}'"
+                        )
+                        continue
+                    metrics.add_latency(time.perf_counter() - start)
+                    return None
+                metrics.add_latency(time.perf_counter() - start)
+                return content
+            except Exception as e:
+                print(f"[VERIFY FAILED] model='gemini:{candidate_model}' exception={e!r}")
+                if idx + 1 < len(models_to_try):
+                    print(
+                        f"[VERIFY FALLBACK] switching Gemini verifier to 'gemini:{models_to_try[idx + 1]}'"
+                    )
+                    continue
+                metrics.add_latency(time.perf_counter() - start)
                 return None
-            content = (resp.text or "").strip()
-            if not content:
-                print(f"[VERIFY FAILED] model={model_id!r} returned empty content")
-                return None
-            return content
-        except Exception as e:
-            metrics.add_latency(time.perf_counter() - start)
-            print(f"[VERIFY FAILED] model={model_id!r} exception={e!r}")
-            return None
 
     # NVIDIA NIM OpenAI-compatible verifier path
     api_key = _get_nim_api_key()
