@@ -235,6 +235,48 @@ def _build_local_graph_edges(claims: List[Dict]) -> List[Dict]:
     return edges
 
 
+def _verify_contradiction_candidates(
+    claims: List[Dict], edges: List[Dict]
+) -> List[Dict]:
+    """Retrieve evidence for and re-verify claims touched by a local NLI contradiction.
+
+    Claims triaged by Call 1 as high-confidence skip have no evidence, so a
+    (frequently spurious) local NLI ``contradicts`` edge would otherwise flag
+    true facts as contradicted with no supporting links. Forcing retrieval +
+    ensemble verification lets real evidence decide instead.
+    """
+    candidate_ids = set()
+    for edge in edges:
+        if edge.get("type") == "contradicts":
+            candidate_ids.add(edge.get("source_id"))
+            candidate_ids.add(edge.get("target_id"))
+
+    to_check = [
+        c for c in claims if c.get("id") in candidate_ids and not c.get("evidence")
+    ]
+    if not to_check:
+        return claims
+
+    forced = []
+    for c in to_check:
+        fc = dict(c)
+        fc["needs_retrieval"] = True
+        fc["search_query"] = fc.get("search_query") or fc.get("text", "")
+        fc.pop("verdict", None)
+        fc.pop("reason", None)
+        fc.pop("verification_path", None)
+        fc.pop("_verifier_results", None)
+        forced.append(fc)
+
+    print(
+        f"[CONTRADICTION CHECK] Re-verifying {len(forced)} claim(s) with web evidence: "
+        f"{[c['id'] for c in forced]}"
+    )
+    rechecked = verify_claims(retrieve_for_claims(forced))
+    rechecked_by_id = {c["id"]: c for c in rechecked}
+    return [rechecked_by_id.get(c.get("id"), c) for c in claims]
+
+
 def _run_verification_pipeline(question: str, answer_text: str) -> Dict[str, Any]:
     """Run the full bounded-cost verification pipeline on (question, answer_text).
 
@@ -271,6 +313,11 @@ def _run_verification_pipeline(question: str, answer_text: str) -> Dict[str, Any
     else:
         verified_claims = _branch_verify()
         edges = []
+
+    # Phase 2.3b: Local NLI contradictions are only a *signal*. Before any claim
+    # is flagged as an internal contradiction, fact-check every contradiction-
+    # involved claim that skipped retrieval against real web evidence.
+    verified_claims = _verify_contradiction_candidates(verified_claims, edges)
 
     # Phase 2.4: Deterministic graph propagation
     claims = propagate_claims(verified_claims, edges)
@@ -828,6 +875,19 @@ async def get_chat_messages(
                         if cl.verdict == ClaimVerdict.REFUTED
                         else "unsupported"
                     )
+                    has_evidence = bool(cl.evidence_sources) or bool(cl.evidence)
+                    if f_status == "contradicted":
+                        reload_reason = (
+                            "Retrieved evidence contradicted this claim."
+                            if has_evidence
+                            else "Internal contradiction detected with another claim without resolving external evidence."
+                        )
+                    else:
+                        reload_reason = (
+                            "Retrieved evidence did not conclusively confirm this claim."
+                            if has_evidence
+                            else "No external evidence was retrieved to verify this claim."
+                        )
                     src = None
                     if cl.evidence_sources:
                         first_ev = cl.evidence_sources[0]
@@ -842,11 +902,7 @@ async def get_chat_messages(
                         "claim": cl.claim_text,
                         "status": f_status,
                         "confidence": cl.confidence,
-                        "reason": (
-                            "Retrieved evidence contradicted this claim."
-                            if f_status == "contradicted"
-                            else "Insufficient external evidence found for this claim."
-                        ),
+                        "reason": reload_reason,
                         "evidence": cl.evidence or "",
                         "retrievalStatus": (
                             "conflicting_evidence"

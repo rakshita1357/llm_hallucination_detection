@@ -69,10 +69,28 @@ def _classify_score(score: float, support_thr: float = 0.5, contradict_thr: floa
     return "neutral"
 
 
+def _label_indices(model) -> Dict[str, int]:
+    """Resolve contradiction/entailment/neutral logit indices from the model config.
+
+    ``cross-encoder/nli-roberta-base`` uses ``{0: contradiction, 1: entailment,
+    2: neutral}`` -- NOT the (contradiction, neutral, entailment) order many NLI
+    models use -- so the order must be read from the config, never hard-coded.
+    """
+    defaults = {"contradiction": 0, "entailment": 1, "neutral": 2}
+    try:
+        id2label = model.model.config.id2label  # type: ignore[attr-defined]
+        resolved = {str(lbl).lower(): int(idx) for idx, lbl in id2label.items()}
+        if all(k in resolved for k in defaults):
+            return {k: resolved[k] for k in defaults}
+    except Exception:
+        pass
+    return defaults
+
+
 def run_nli_on_claim_pairs(
     claim_pairs: List[Dict],
     support_threshold: float = 0.5,
-    contradict_threshold: float = 0.1,
+    contradict_threshold: float = 0.9,
 ) -> List[Dict]:
     """Run a local NLI model on a list of claim pairs.
 
@@ -109,31 +127,43 @@ def run_nli_on_claim_pairs(
             for cp in claim_pairs
         ]
 
-    # Prepare input for the cross‑encoder: each entry is a [premise, hypothesis]
-    # pair. We treat ``claim1`` as the premise and ``claim2`` as the hypothesis.
-    inputs = [[cp["claim1_text"], cp["claim2_text"]] for cp in claim_pairs]
-    scores = model.predict(inputs)
+    import numpy as _np
 
-    # ``scores`` is an array of shape (batch, 3) – one score per NLI class
-    # (contradiction, neutral, entailment). We select the class with the highest
-    # score for each pair.
-    label_map = {0: "contradicts", 1: "neutral", 2: "supports"}
+    # Score both directions (A->B and B->A). Claim-vs-claim NLI on two
+    # *different* facts about the same topic (e.g. "originated in Wuhan" vs
+    # "Lombardy became Europe's epicenter") is very noisy in one direction, so
+    # a contradiction is only accepted when it is strong in BOTH directions.
+    forward = [[cp["claim1_text"], cp["claim2_text"]] for cp in claim_pairs]
+    backward = [[cp["claim2_text"], cp["claim1_text"]] for cp in claim_pairs]
+    raw = _np.asarray(model.predict(forward + backward), dtype=float)
+    if raw.ndim != 2 or raw.shape[0] != 2 * len(claim_pairs):
+        return [
+            {"claim1_id": cp.get("claim1_id"), "claim2_id": cp.get("claim2_id"), "nli": "neutral"}
+            for cp in claim_pairs
+        ]
+
+    # Softmax logits -> probabilities
+    exp = _np.exp(raw - raw.max(axis=1, keepdims=True))
+    probs = exp / exp.sum(axis=1, keepdims=True)
+    fwd_probs, bwd_probs = probs[: len(claim_pairs)], probs[len(claim_pairs):]
+
+    idx = _label_indices(model)
+    c_i, e_i = idx["contradiction"], idx["entailment"]
 
     results: List[Dict] = []
-    for cp, score_vec in zip(claim_pairs, scores):
-        # Convert to NumPy array for uniform handling.
-        import numpy as _np
-        arr = _np.asarray(score_vec).ravel()
-        if arr.size == 0:
-            # Fallback – treat as neutral if no scores.
-            label = "neutral"
+    for cp, fp, bp in zip(claim_pairs, fwd_probs, bwd_probs):
+        if fp[c_i] >= contradict_threshold and bp[c_i] >= contradict_threshold:
+            label = "contradicts"
+        elif fp[e_i] >= support_threshold and int(_np.argmax(fp)) == e_i:
+            label = "supports"
         else:
-            idx = int(_np.argmax(arr))
-            label = label_map.get(idx, "neutral")
+            label = "neutral"
         results.append({
             "claim1_id": cp.get("claim1_id"),
             "claim2_id": cp.get("claim2_id"),
             "nli": label,
+            "contradiction_prob": round(float(min(fp[c_i], bp[c_i])), 3),
+            "entailment_prob": round(float(fp[e_i]), 3),
         })
     return results
 
@@ -148,7 +178,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Run local NLI on claim pairs.")
     parser.add_argument("pairs_file", help="Path to JSON file containing a list of claim‑pair objects.")
     parser.add_argument("--support_thr", type=float, default=0.5, help="Score >= this is considered 'supports'.")
-    parser.add_argument("--contradict_thr", type=float, default=0.1, help="Score <= this is considered 'contradicts'.")
+    parser.add_argument("--contradict_thr", type=float, default=0.9, help="Contradiction prob (both directions) >= this is 'contradicts'.")
     args = parser.parse_args()
 
     try:
